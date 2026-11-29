@@ -7,7 +7,7 @@
 //! codes (as digests) are in `oauth-users.json` (see [`crate::Users`]).
 //! Codes, login tickets, CIMD documents and assertion `jti`s live in memory.
 
-use crate::cimd::{AuthMethod, Cimd, CimdError};
+use crate::cimd::{AuthMethod, Cimd, CimdError, url_host};
 use crate::guard::{AuthFailures, authenticated, banned_response, serve_when_banned};
 use crate::jwt;
 use crate::users::{Refused, Users};
@@ -1402,7 +1402,12 @@ async fn register(
         c.client_id,
         c.client_name.as_deref().unwrap_or("unnamed"),
         c.token_endpoint_auth_method,
-        c.redirect_uris.join(" ")
+        // A pattern may allow any path and query: only the hosts.
+        c.redirect_uris
+            .iter()
+            .map(|u| redirect_host(u))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     (
         StatusCode::CREATED,
@@ -1493,7 +1498,10 @@ impl OAuth {
             return Err(UNKNOWN_CLIENT.into());
         }
         if !self.cimd_allowed(id) {
-            eprintln!("oauth: client_id {id} is not in the CIMD allowlist");
+            eprintln!(
+                "oauth: client_id from {:?} is not in the CIMD allowlist",
+                url_host(id)
+            );
             return Err("This client is not allowed on this server.".into());
         }
         match self.0.cimd.get(id).await {
@@ -1732,8 +1740,12 @@ impl OAuth {
                 )
             }
             Err(why) => {
-                // Typed by anyone: logged escaped and cut short.
-                let shown: String = email.chars().take(100).collect();
+                // Typed by anyone, perhaps the code in the wrong field: only
+                // a known address is logged, escaped and cut short.
+                let shown: String = match why {
+                    Refused::UnknownEmail => "(unknown address)".into(),
+                    _ => email.chars().take(100).collect(),
+                };
                 eprintln!("oauth: enrolment code refused for {shown:?}: {why}");
                 record_failure(failures, "oauth enrolment code");
                 html(
@@ -1824,7 +1836,7 @@ impl OAuth {
         let invalid =
             |d: &str| Box::new(oerr(StatusCode::UNAUTHORIZED, "invalid_client", d).into_response());
         let unavailable = |e: &str| {
-            eprintln!("oauth: client {client_id}: {e}");
+            eprintln!("oauth: client from {:?}: {e}", url_host(client_id));
             Box::new(
                 oerr(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1835,7 +1847,10 @@ impl OAuth {
             )
         };
         if !self.cimd_allowed(client_id) {
-            eprintln!("oauth: client_id {client_id} is not in the CIMD allowlist");
+            eprintln!(
+                "oauth: client_id from {:?} is not in the CIMD allowlist",
+                url_host(client_id)
+            );
             return Err(invalid("client not allowed"));
         }
         let doc = match self.0.cimd.get(client_id).await {
@@ -2055,7 +2070,10 @@ async fn token(
             eprintln!(
                 "oauth: client_id {client_id} was registered by DCR, which is closed; \
                  {} refused",
-                r.grant_type.as_deref().unwrap_or("grant")
+                r.grant_type
+                    .as_deref()
+                    .filter(|g| matches!(*g, "authorization_code" | "refresh_token"))
+                    .unwrap_or("grant")
             );
             return oerr(
                 StatusCode::UNAUTHORIZED,

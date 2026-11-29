@@ -22,7 +22,8 @@
 //! (`/.well-known/openid-configuration`, path-suffixed variants, ...) before
 //! and after registering, browsers ask for `/favicon.ico`, uptime monitors for
 //! `/`, and a chatty client must not get its (often shared) IP banned. They
-//! are rate-limited like everything else and logged as a `debug:` line.
+//! are rate-limited like everything else and logged as a `debug:` line
+//! without the path, which may hold a secret.
 //!
 //! Shared IPs: a home or office network or a mobile carrier puts many clients
 //! behind one public address, and a ban caused by one of them (a scanner, a
@@ -181,6 +182,23 @@ pub fn harmless_probe(method: &Method, path: &str) -> bool {
             && matches!(path, "/" | "/favicon.ico" | "/robots.txt"))
 }
 
+/// `method` for the log: HTTP allows any token as a method, so only the
+/// standard names are shown.
+fn method_name(method: &Method) -> &str {
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS
+        | Method::CONNECT
+        | Method::TRACE => method.as_str(),
+        _ => "other",
+    }
+}
+
 impl Guard {
     pub fn new(limits: Limits) -> Self {
         Self {
@@ -284,11 +302,10 @@ impl Guard {
         false
     }
 
-    /// A request matched no route: log it, and count it if
-    /// [`Limits::count_unknown_path`] says so.
+    /// A request matched no route: log it (never its path, which may hold
+    /// a secret), and count it if [`Limits::count_unknown_path`] says so.
     fn unknown_path(&self, method: &Method, path: &str, ip: &str) {
-        let shown: String = path.chars().take(200).collect();
-        eprintln!("debug: unknown path {method} {shown} from {ip}");
+        eprintln!("debug: unknown path {}", method_name(method));
         if let Some(count) = self.limits.count_unknown_path
             && !harmless_probe(method, path)
             && count(method, path)
@@ -835,6 +852,46 @@ mod tests {
             status(&a, "GET", "/t/good", "192.0.2.44").await,
             StatusCode::TOO_MANY_REQUESTS,
             "paths the hook accepts are counted"
+        );
+    }
+
+    /// What the log leaves out still reaches the hook: the real method and
+    /// the whole path, as sent and without the query.
+    #[tokio::test]
+    async fn counting_hook_gets_the_real_method_and_path() {
+        fn long_path() -> String {
+            format!("/a%2Fb/%C3%A9/{}/end", "x".repeat(1000))
+        }
+        fn count_brew(m: &Method, path: &str) -> bool {
+            m.as_str() == "BREW" && path == long_path()
+        }
+        let a = app(Limits {
+            max_failures: 2,
+            count_unknown_path: Some(count_brew),
+            ..Default::default()
+        });
+        let (ip, path) = ("192.0.2.45", long_path());
+        for (m, p) in [
+            ("GET", path.clone()),
+            ("OTHER", path.clone()),
+            ("BREW", path[..200].to_string()),
+            ("BREW", format!("{path}/more")),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(status(&a, m, &p, ip).await, StatusCode::NOT_FOUND);
+            }
+        }
+        assert_eq!(status(&a, "GET", "/t/good", ip).await, StatusCode::OK);
+        for q in ["", "?query"] {
+            assert_eq!(
+                status(&a, "BREW", &format!("{path}{q}"), ip).await,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            status(&a, "GET", "/t/good", ip).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "banned at the second counted request"
         );
     }
 

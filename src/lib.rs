@@ -77,6 +77,8 @@ mod users;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
+mod log_tests;
+#[cfg(test)]
 mod sign_in_tests;
 #[cfg(test)]
 mod test_https;

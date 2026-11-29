@@ -123,7 +123,7 @@ fn dns_host(u: &str) -> Option<String> {
 }
 
 /// The host of `u` as written, for the log.
-fn url_host(u: &str) -> &str {
+pub(crate) fn url_host(u: &str) -> &str {
     uri_parts(u).map_or("(no host)", |p| p.host)
 }
 

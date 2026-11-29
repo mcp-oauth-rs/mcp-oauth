@@ -29,8 +29,9 @@
   shared) IP banned. Those only cost the rate limit.
 - Unknown paths (no route matched): the app's own fallback answers if it
   has one (`protect` keeps it), else axum's 404; rate-limited; logged on
-  stderr as `debug: unknown path <METHOD> <path> from <ip>` (path without
-  query; not for a banned IP). Not counted by default; with
+  stderr as `debug: unknown path <METHOD>` (`other` for a method that is
+  not a standard one; never the path, which may hold a secret; not for a
+  banned IP). Not counted by default; with
   `count_unknown_path: Some(f)`, counted when `f(&method, path)` is true,
   except `harmless_probe`s (`GET`/`HEAD` on `/`, `/favicon.ico`,
   `/robots.txt`, anything under `/.well-known/`), which never count. For

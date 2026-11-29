@@ -21,19 +21,19 @@ const IP: &str = "198.51.100.7";
 const JWKS: &str = "https://chatgpt.com/oauth/jwks.json";
 const TOKEN_URL: &str = "https://issuer.test/oauth/token";
 
-struct Resp {
-    status: StatusCode,
+pub(crate) struct Resp {
+    pub(crate) status: StatusCode,
     headers: axum::http::HeaderMap,
-    body: String,
+    pub(crate) body: String,
 }
 
 impl Resp {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
     }
 }
 
-async fn send(app: &Router, req: Request<Body>) -> Resp {
+pub(crate) async fn send(app: &Router, req: Request<Body>) -> Resp {
     let r = app.clone().oneshot(req).await.unwrap();
     let status = r.status();
     let headers = r.headers().clone();
@@ -45,7 +45,7 @@ async fn send(app: &Router, req: Request<Body>) -> Resp {
     }
 }
 
-fn form(path: &str, pairs: &[(&str, &str)]) -> Request<Body> {
+pub(crate) fn form(path: &str, pairs: &[(&str, &str)]) -> Request<Body> {
     Request::post(path)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header("cf-connecting-ip", IP)
@@ -86,12 +86,12 @@ fn query_param(url: &str, k: &str) -> Option<String> {
         .map(|(_, v)| v)
 }
 
-fn challenge() -> String {
+pub(crate) fn challenge() -> String {
     B64.encode(Sha256::digest(VERIFIER.as_bytes()))
 }
 
 /// `/mcp` echoes the grant's client_id; everything inside `protect`.
-fn app_with(o: &OAuth, lim: Limits) -> Router {
+pub(crate) fn app_with(o: &OAuth, lim: Limits) -> Router {
     let r = Router::new()
         .route(
             "/mcp",
@@ -118,7 +118,7 @@ fn enrol(o: &OAuth) -> String {
 }
 
 /// authorize (GET) -> login (address and code) -> consent -> code, for `client_id` and `redirect`.
-async fn authorize(
+pub(crate) async fn authorize(
     o: &OAuth,
     app: &Router,
     client_id: &str,
@@ -164,7 +164,7 @@ async fn authorize(
     query_param(&loc, "code").unwrap()
 }
 
-fn exchange<'a>(
+pub(crate) fn exchange<'a>(
     client_id: &'a str,
     code: &'a str,
     redirect: &'a str,

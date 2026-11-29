@@ -669,6 +669,7 @@ dependencies = [
  "base64",
  "getrandom 0.4.3",
  "hex",
+ "log",
  "reqwest",
  "serde",
  "serde_json",
@@ -679,6 +680,7 @@ dependencies = [
  "tokio-rustls",
  "tower",
  "tower-http",
+ "tracing",
 ]
 
 [[package]]
