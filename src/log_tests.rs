@@ -13,7 +13,7 @@ use crate::cimd::{
 use crate::flow_tests::{app_with, authorize, challenge, exchange, form, send};
 use crate::jwt::tests::{Signer, claims};
 use crate::oauth::tests::{TEST_USER, config, tmp_dir};
-use crate::oauth::unix_now;
+use crate::oauth::{digest, unix_now};
 use crate::test_https::{LocalResolver, Route, Server, ca};
 use crate::{AuthFailures, Guard, Limits, OAuth};
 use axum::Router;
@@ -1138,10 +1138,13 @@ async fn addresses(o: &OAuth, lim: &Limits, log: &mut Vec<String>) {
 
     // An app can pass any text, with line breaks too.
     let guard = Guard::new(lim.clone());
+    let key = format!("sha256:{}", digest("fakesecret"));
     for address in [
         hostile(),
         "\nbanning fakesecret".into(),
         " 192.0.2.7".into(),
+        "fakesecret".repeat(50_000),
+        key,
     ] {
         let failures = AuthFailures::new(guard.clone(), address);
         assert!(!failures.record("made-up token"));

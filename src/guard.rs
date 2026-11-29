@@ -42,6 +42,7 @@
 //! Spoofing the header only lets an attacker spread over buckets they could
 //! already get by using more IPs; the global caps still bound the total.
 
+use crate::oauth::digest;
 use axum::{
     Router,
     extract::{Request, State},
@@ -112,12 +113,34 @@ struct Client {
     banned_until: Option<Instant>,
 }
 
+/// Longest client address value that is its own [`Key`], in bytes.
+const MAX_PLAIN_KEY: usize = 64;
+
+/// Key of a client in the map of the [`Guard`]. Only [`Key::of`] makes one,
+/// and the map takes nothing else.
+#[derive(PartialEq, Eq, Hash)]
+struct Key(String);
+
+impl Key {
+    /// `ip` itself, or if it is longer than [`MAX_PLAIN_KEY`] (no real
+    /// address is), `sha256:` and its SHA-256 in hex. This form is longer
+    /// than [`MAX_PLAIN_KEY`] too: a value equal to the key of another one
+    /// has a key of its own.
+    fn of(ip: &str) -> Self {
+        if ip.len() <= MAX_PLAIN_KEY {
+            Key(ip.to_string())
+        } else {
+            Key(["sha256:", &digest(ip)].concat())
+        }
+    }
+}
+
 /// Rate limit and ban state, per client IP. Cheap to clone (shared state):
 /// keep a clone to record failures from code that has no [`AuthFailures`].
 #[derive(Clone)]
 pub struct Guard {
     limits: Limits,
-    clients: Arc<Mutex<HashMap<String, Client>>>,
+    clients: Arc<Mutex<HashMap<Key, Client>>>,
 }
 
 pub fn client_ip(h: &HeaderMap) -> String {
@@ -200,8 +223,9 @@ fn method_name(method: &Method) -> &str {
     }
 }
 
-/// The limit key `ip` for the log. A client may have sent anything as its
-/// address: only a parsed one is shown, or the "unknown" of [`client_ip`].
+/// The client address `ip` for the log. A client may have sent anything as
+/// its address: only a parsed one is shown, or the "unknown" of
+/// [`client_ip`].
 fn log_ip(ip: &str) -> String {
     match ip.parse::<IpAddr>() {
         Ok(addr) => addr.to_string(),
@@ -224,11 +248,11 @@ impl Guard {
 
     fn client<'a>(
         &self,
-        m: &'a mut HashMap<String, Client>,
-        ip: &str,
+        m: &'a mut HashMap<Key, Client>,
+        key: Key,
         now: Instant,
     ) -> &'a mut Client {
-        m.entry(ip.to_string()).or_insert(Client {
+        m.entry(key).or_insert(Client {
             tokens: self.limits.per_ip_burst,
             last: now,
             failures: Vec::new(),
@@ -239,6 +263,7 @@ impl Guard {
     /// Account one request from `ip`: the token bucket first, banned or not
     /// (a banned IP is rate-limited like any other), then the ban.
     pub fn admit(&self, ip: &str, now: Instant) -> Verdict {
+        let key = Key::of(ip);
         let mut m = self.clients.lock().expect("guard lock");
         // Bound memory under a flood of distinct IPs: drop idle entries.
         if m.len() > 50_000 {
@@ -248,7 +273,7 @@ impl Guard {
             });
         }
         let lim = self.limits.clone();
-        let c = self.client(&mut m, ip, now);
+        let c = self.client(&mut m, key, now);
         let mut banned = false;
         if let Some(b) = c.banned_until {
             if b > now {
@@ -270,8 +295,9 @@ impl Guard {
 
     /// Whether `ip` is banned at `now`.
     pub fn is_banned(&self, ip: &str, now: Instant) -> bool {
+        let key = Key::of(ip);
         let m = self.clients.lock().expect("guard lock");
-        m.get(ip)
+        m.get(&key)
             .and_then(|c| c.banned_until)
             .is_some_and(|b| b > now)
     }
@@ -279,8 +305,9 @@ impl Guard {
     /// Tests: end of the ban of `ip` and failures in its window.
     #[cfg(test)]
     pub(crate) fn state(&self, ip: &str) -> (Option<Instant>, usize) {
+        let key = Key::of(ip);
         let m = self.clients.lock().expect("guard lock");
-        m.get(ip)
+        m.get(&key)
             .map_or((None, 0), |c| (c.banned_until, c.failures.len()))
     }
 
@@ -288,9 +315,10 @@ impl Guard {
     /// While a ban runs, failures are neither counted nor logged (the request
     /// gets 429 anyway) and do not extend it.
     pub fn auth_failed(&self, ip: &str, what: &str, now: Instant) -> bool {
+        let key = Key::of(ip);
         let mut m = self.clients.lock().expect("guard lock");
         let lim = self.limits.clone();
-        let c = self.client(&mut m, ip, now);
+        let c = self.client(&mut m, key, now);
         if c.banned_until.is_some_and(|b| b > now) {
             return true;
         }
@@ -524,10 +552,10 @@ mod tests {
         assert_eq!(client_ip(&HeaderMap::new()), "unknown");
     }
 
-    /// The limit key is the value as sent, even when the log shows two keys
-    /// as the same text: a ban of one does not affect the other.
+    /// Different values are different keys, even when the log shows them as
+    /// the same text: a ban of one does not affect the other.
     #[tokio::test]
-    async fn keys_are_the_values_as_sent() {
+    async fn different_values_are_different_keys() {
         let long = "x".repeat(1000);
         for (a, b) in [
             ("one text", "another text"),
@@ -575,9 +603,149 @@ mod tests {
         );
     }
 
+    /// Values of every length, each different from all the others: real
+    /// addresses, short texts, long values that differ in one character, and
+    /// values that are the keys of other values.
+    fn values() -> Vec<String> {
+        let big = "x".repeat(500_000);
+        let key = |v: &str| format!("sha256:{}", digest(v));
+        let mut all: Vec<String> = ["unknown", "192.0.2.5", "2001:db8::5", "2001:DB8::5", "text"]
+            .map(String::from)
+            .into();
+        all.extend([63, 64, 65].map(|n| "x".repeat(n)));
+        all.extend([format!("{}y", &big[..63]), format!("{}y", &big[..64])]);
+        all.extend([format!("y{}", &big[1..]), format!("{}y", &big[1..])]);
+        all.extend([key(&big), key(&key(&big)), key(&"x".repeat(65))]);
+        all.extend([key("text"), key("192.0.2.5"), digest(&big)]);
+        all.push(big);
+        let n = all.len();
+        assert_eq!(
+            n,
+            std::collections::HashSet::<&String>::from_iter(&all).len()
+        );
+        all
+    }
+
+    /// Up to 64 bytes a value is its own key; the key of a longer one has a
+    /// fixed size. Every function of the guard finds the same entry.
+    #[test]
+    fn long_values_use_a_fixed_size_key() {
+        let t0 = Instant::now();
+        let (x63, x64, x65) = ("x".repeat(63), "x".repeat(64), "x".repeat(65));
+        let big = "x".repeat(500_000);
+        let key65 = "sha256:9537c5fdf120482f7d58d25e9ed583f52c02b4e304ea814db1633ad565aed7e9";
+        let key_big = "sha256:c7adf6280412b3f9acbd4759796fdb295f7894b4a2a7a9d3412b3c72d2434442";
+        let key_of_key = format!("sha256:{}", digest(key_big));
+        for (value, key) in [
+            ("unknown", "unknown"),
+            ("192.0.2.5", "192.0.2.5"),
+            ("2001:DB8::5", "2001:DB8::5"),
+            (&x63, &x63),
+            (&x64, &x64),
+            (&x65, key65),
+            (&big, key_big),
+            (key_big, &key_of_key),
+        ] {
+            let stored = |g: &Guard| -> Vec<(String, usize)> {
+                let m = g.clients.lock().unwrap();
+                m.keys().map(|k| (k.0.clone(), k.0.capacity())).collect()
+            };
+            let size = if value.len() > 64 { 71 } else { value.len() };
+            let want = vec![(key.to_string(), size)];
+            assert_eq!(key.len(), size);
+            // Whichever function makes the entry.
+            let g = small();
+            assert_eq!(g.admit(value, t0), Verdict::Ok);
+            assert_eq!(stored(&g), want);
+            let g = small();
+            assert!(!g.is_banned(value, t0));
+            assert_eq!(g.state(value), (None, 0));
+            assert!(!AuthFailures::new(g.clone(), value).banned());
+            assert_eq!(stored(&g), [], "a lookup stores nothing");
+            assert!(!g.auth_failed(value, "t", t0));
+            assert_eq!(stored(&g), want);
+            let f = AuthFailures::new(g.clone(), value);
+            assert_eq!(f.ip(), value, "the value as given");
+            assert!(!f.record("t"));
+            assert!(f.record("t"), "third failure");
+            assert!(g.is_banned(value, t0));
+            assert_eq!(g.state(value).1, 3);
+            assert_eq!(g.admit(value, t0), Verdict::Banned);
+            assert_eq!(stored(&g), want);
+        }
+    }
+
+    /// Direct calls: each value has its own bucket, failures and ban.
+    #[test]
+    fn values_have_separate_limits_in_direct_calls() {
+        let t0 = Instant::now();
+        let g = Guard::new(Limits {
+            per_ip_burst: 2.0,
+            ..small().limits().clone()
+        });
+        let all = values();
+        for (i, v) in all.iter().enumerate() {
+            assert_eq!(g.admit(v, t0), Verdict::Ok, "value {i}");
+            for n in 1..=3 {
+                assert!(!g.is_banned(v, t0), "value {i}");
+                assert_eq!(g.state(v), (None, n - 1), "value {i}");
+                assert_eq!(g.auth_failed(v, "t", t0), n == 3, "value {i}");
+            }
+            assert_eq!(g.admit(v, t0), Verdict::Banned, "value {i}");
+            assert_eq!(g.admit(v, t0), Verdict::RateLimited, "value {i}");
+            for (j, other) in all.iter().enumerate() {
+                assert_eq!(g.is_banned(other, t0), j <= i, "values {i} and {j}");
+            }
+        }
+        assert_eq!(g.clients.lock().unwrap().len(), all.len());
+        let later = t0 + Duration::from_secs(101);
+        for (i, v) in all.iter().enumerate() {
+            assert!(!g.is_banned(v, later), "value {i}");
+            assert_eq!(g.admit(v, later), Verdict::Ok, "value {i}");
+            assert_eq!(g.state(v), (None, 0), "value {i}");
+        }
+    }
+
+    /// The same through [`protect`], in both modes, on the entries that
+    /// direct calls use.
+    #[tokio::test]
+    async fn values_have_separate_bans_in_requests() {
+        for shared in [false, true] {
+            let g = Guard::new(Limits {
+                max_failures: 2,
+                serve_authenticated_when_banned: shared,
+                ..Default::default()
+            });
+            let (app, all, now) = (app_of(g.clone()), values(), Instant::now());
+            for (i, v) in all.iter().enumerate() {
+                assert_eq!(get_(&app, "/t/good", v).await, StatusCode::OK, "value {i}");
+                assert_eq!(get_(&app, "/t/bad", v).await, StatusCode::NOT_FOUND);
+                // The second failure: by a request, or by a direct call.
+                if i % 2 == 0 {
+                    get_(&app, "/t/bad", v).await;
+                } else {
+                    assert!(g.auth_failed(v, "t", now), "value {i}");
+                }
+                assert_eq!(
+                    get_(&app, "/t/good", v).await,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "value {i}"
+                );
+                for (j, other) in all.iter().enumerate() {
+                    assert_eq!(g.is_banned(other, now), j <= i, "values {i} and {j}");
+                }
+            }
+            assert_eq!(g.clients.lock().unwrap().len(), all.len());
+        }
+    }
+
     /// `/t/{token}`: "good" is 200, anything else 404 + an auth failure
     /// reported through the extension (like a URL path token).
     fn app(lim: Limits) -> Router {
+        app_of(Guard::new(lim))
+    }
+
+    fn app_of(guard: Guard) -> Router {
         let r = Router::new()
             .route("/healthz", get(|| async { "ok" }))
             .route(
@@ -596,7 +764,7 @@ mod tests {
                     },
                 ),
             );
-        protect(r, Guard::new(lim))
+        protect(r, guard)
     }
 
     async fn get_(app: &Router, path: &str, ip: &str) -> StatusCode {

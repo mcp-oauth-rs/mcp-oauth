@@ -59,6 +59,9 @@ one address. Upgrading: [Migration from 0.1](docs/migration.md).
   a `client_id` URL only the host is logged, at most 253 bytes of it, also
   for sign-ins, authorizations and rejected client assertions. The
   `client_name` of a new registration is not logged.
+- Long client address values use a fixed-size key: above 64 bytes, the rate
+  limits and bans use `sha256:` and the SHA-256 of the value. Real addresses
+  behave as before.
 
 - `fetches_shared_and_bounded` failed now and then with "9 connections at
   once": the local HTTPS test server counted a connection until it was
