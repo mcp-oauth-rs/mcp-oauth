@@ -50,6 +50,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -199,6 +200,16 @@ fn method_name(method: &Method) -> &str {
     }
 }
 
+/// The limit key `ip` for the log. A client may have sent anything as its
+/// address: only a parsed one is shown, or the "unknown" of [`client_ip`].
+fn log_ip(ip: &str) -> String {
+    match ip.parse::<IpAddr>() {
+        Ok(addr) => addr.to_string(),
+        Err(_) if ip == "unknown" => ip.into(),
+        Err(_) => "invalid address".into(),
+    }
+}
+
 impl Guard {
     pub fn new(limits: Limits) -> Self {
         Self {
@@ -287,14 +298,15 @@ impl Guard {
             .retain(|t| now.duration_since(*t) < lim.fail_window);
         c.failures.push(now);
         let n = c.failures.len() as u32;
+        let shown = log_ip(ip);
         eprintln!(
-            "auth failure ({what}) from {ip} [{n}/{} in window]",
+            "auth failure ({what}) from {shown} [{n}/{} in window]",
             lim.max_failures
         );
         if n >= lim.max_failures {
             c.banned_until = Some(now + lim.ban_for);
             eprintln!(
-                "banning {ip} for {}s after {n} auth failures",
+                "banning {shown} for {}s after {n} auth failures",
                 lim.ban_for.as_secs()
             );
             return true;
@@ -510,6 +522,57 @@ mod tests {
         h.insert("cf-connecting-ip", "203.0.113.7".parse().unwrap());
         assert_eq!(client_ip(&h), "203.0.113.7");
         assert_eq!(client_ip(&HeaderMap::new()), "unknown");
+    }
+
+    /// The limit key is the value as sent, even when the log shows two keys
+    /// as the same text: a ban of one does not affect the other.
+    #[tokio::test]
+    async fn keys_are_the_values_as_sent() {
+        let long = "x".repeat(1000);
+        for (a, b) in [
+            ("one text", "another text"),
+            ("one text", "invalid address"),
+            (long.as_str(), &long[1..]),
+            ("192.0.2.5:1", "192.0.2.5:2"),
+            ("192.0.2.5", "192.0.2.5:1"),
+            ("fe80::1%a", "fe80::1%b"),
+            ("2001:db8::1", "2001:DB8::1"),
+            ("2001:db8::1", "2001:0db8:0:0:0:0:0:1"),
+            ("192.0.2.5", "::ffff:192.0.2.5"),
+        ] {
+            let app = app(Limits {
+                max_failures: 2,
+                ..Default::default()
+            });
+            for (banned, other) in [(a, b), (b, a)] {
+                for _ in 0..2 {
+                    assert_eq!(get_(&app, "/t/good", banned).await, StatusCode::OK);
+                    assert_eq!(get_(&app, "/t/bad", banned).await, StatusCode::NOT_FOUND);
+                }
+                assert_eq!(
+                    get_(&app, "/t/good", banned).await,
+                    StatusCode::TOO_MANY_REQUESTS
+                );
+                if banned == a {
+                    assert_eq!(
+                        get_(&app, "/t/good", other).await,
+                        StatusCode::OK,
+                        "{other}"
+                    );
+                }
+            }
+        }
+        // The text "unknown" and no header are one key.
+        let app = app(Limits {
+            max_failures: 1,
+            ..Default::default()
+        });
+        assert_eq!(get_(&app, "/t/bad", "unknown").await, StatusCode::NOT_FOUND);
+        let req = axum::http::Request::get("/t/good").body(Body::empty());
+        assert_eq!(
+            app.clone().oneshot(req.unwrap()).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     /// `/t/{token}`: "good" is 200, anything else 404 + an auth failure

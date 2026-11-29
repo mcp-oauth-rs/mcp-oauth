@@ -1830,8 +1830,9 @@ enum AssertionError {
     Unavailable,
     /// The client's metadata or key set is unusable (not counted against the IP).
     Unusable(String),
-    /// Bad assertion: counted as an authentication failure.
-    Rejected(String),
+    /// Bad assertion: counted as an authentication failure. Logged, so only
+    /// fixed text.
+    Rejected(&'static str),
 }
 
 impl OAuth {
@@ -1914,7 +1915,7 @@ impl OAuth {
         assertion: &str,
         now: u64,
     ) -> Result<(), AssertionError> {
-        let rejected = |s: &str| AssertionError::Rejected(s.to_string());
+        let rejected = AssertionError::Rejected;
         let key_err = |e: CimdError| match e {
             CimdError::Unavailable(_) => AssertionError::Unavailable,
             CimdError::Invalid(r) => AssertionError::Unusable(r.to_string()),

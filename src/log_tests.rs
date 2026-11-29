@@ -1,6 +1,7 @@
 //! Nothing secret in the output: neither what clients send, nor what the
 //! client metadata documents say, nor the credentials issued here. And
-//! nobody can write or break a line of the log. The test runs itself again
+//! nobody can write or break a line of the log, not even with the header of
+//! the client address. The test runs itself again
 //! as a child process, which serves complete apps on loopback and sends them
 //! requests full of made-up secrets, with the logs of the dependencies at
 //! trace level; the parent reads all the child wrote on stdout and stderr.
@@ -14,7 +15,7 @@ use crate::jwt::tests::{Signer, claims};
 use crate::oauth::tests::{TEST_USER, config, tmp_dir};
 use crate::oauth::unix_now;
 use crate::test_https::{LocalResolver, Route, Server, ca};
-use crate::{Limits, OAuth};
+use crate::{AuthFailures, Guard, Limits, OAuth};
 use axum::Router;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -29,20 +30,23 @@ const CHILD: &str = "MCP_OAUTH_LOG_TEST_DIR";
 /// The credentials the child was issued, one per line, for the parent.
 const ISSUED: &str = "issued";
 /// The lines the child expects in its log, for the parent: exactly those
-/// that start with one of [`EXACT`], in any order.
+/// that start with one of [`EXACT`] or end with [`EXACT_END`], in any order.
 const EXPECTED: &str = "expected";
-const EXACT: [&str; 4] = [
+const EXACT: [&str; 5] = [
+    "banning ",
     "oauth: client",
     "oauth: registered ",
     "oauth: owner@",
     "oauth: using ",
 ];
+/// The failures of the apps that ban at the second one.
+const EXACT_END: &str = "/2 in window]";
 /// How every line of the child's stderr starts: the crate's own lines, then
 /// what [`Log`] and [`Trace`] write. Anything else is a broken line.
 const STARTS: [&str; 6] = [
     "oauth: ",
     "auth failure (",
-    "banning 192.0.2.1 for ",
+    "banning ",
     "debug: unknown path ",
     "log ",
     "tracing ",
@@ -170,10 +174,11 @@ fn no_secret_in_the_output() {
         .collect();
     assert!(broken.is_empty(), "broken lines: {broken:#?}");
 
-    // One line for each refusal, sign-in, registration and cached copy.
+    // One line for each refusal, sign-in, registration, cached copy and ban,
+    // and for each failure before these bans.
     let mut got: Vec<&str> = stderr
         .lines()
-        .filter(|l| EXACT.iter().any(|s| l.starts_with(s)))
+        .filter(|l| EXACT.iter().any(|s| l.starts_with(s)) || l.ends_with(EXACT_END))
         .collect();
     let mut want: Vec<&str> = expected.lines().collect();
     got.sort_unstable();
@@ -323,6 +328,10 @@ async fn raw(
          x-custom: fakesecret-custom\r\n{auth}{headers}content-length: {}\r\n\r\n{body}",
         body.len()
     );
+    raw_request(addr, &req).await
+}
+
+async fn raw_request(addr: SocketAddr, req: &str) -> (u16, String) {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     s.write_all(req.as_bytes()).await.unwrap();
     let mut resp = Vec::new();
@@ -428,17 +437,19 @@ async fn child(dir: &Path) {
     log.push(refused("claude.cimd.test", "HTTP status 503"));
     log.push("oauth: using the cached client metadata of \"claude.cimd.test\"".into());
 
-    // A ban, by unknown paths.
+    // Bans: by unknown paths, then for each kind of client address.
     let lim = Limits {
         max_failures: 2,
         count_unknown_path: Some(|_, _| true),
         ..limits()
     };
-    let addr = serve(app_with(&closed, lim)).await;
+    let addr = serve(app_with(&closed, lim.clone())).await;
     for want in [404, 404, 429] {
         let (code, _) = raw(addr, "GET", "/mcp/t/fakesecret-ban", "", "").await;
         assert_eq!(code, want);
     }
+    banned("unknown path", "192.0.2.1", &mut log);
+    addresses(&closed, &lim, &mut log).await;
     log::trace!(target: "capture", "still works");
     tracing::trace!(target: "capture", "still works");
     std::fs::write(dir.join(ISSUED), issued.join("\n")).unwrap();
@@ -1049,5 +1060,92 @@ async fn fetch_caps(addr: SocketAddr, srv: &Server, log: &mut Vec<String>) {
     }
     for s in slow {
         assert_eq!(s.await.unwrap(), 400);
+    }
+}
+
+/// The log of two failures and the ban after them.
+fn banned(what: &str, shown: &str, log: &mut Vec<String>) {
+    for n in 1..=2 {
+        log.push(format!(
+            "auth failure ({what}) from {shown} [{n}/2 in window]"
+        ));
+    }
+    log.push(format!("banning {shown} for 3600s after 2 auth failures"));
+}
+
+/// A ban for each kind of client address, in each header: the log shows
+/// only real addresses, as parsed.
+async fn addresses(o: &OAuth, lim: &Limits, log: &mut Vec<String>) {
+    const CF: &str = "cf-connecting-ip";
+    const XFF: &str = "x-forwarded-for";
+    const INVALID: &str = "invalid address";
+    let long = format!("fakesecret{}", "x".repeat(300_000));
+    let mut cases = Vec::new();
+    for (value, shown) in [
+        ("192.0.2.7", "192.0.2.7"),
+        (" \t192.0.2.7\t ", "192.0.2.7"),
+        ("2001:db8::7", "2001:db8::7"),
+        ("2001:0DB8:0:0:0000:0:0:7", "2001:db8::7"),
+        ("::FFFF:192.0.2.7", "::ffff:192.0.2.7"),
+        ("unknown", "unknown"),
+        ("Unknown", INVALID),
+        // Not ASCII: as if there was no header.
+        ("fakesecret \u{e9}\u{85}\u{2028}\u{202e}", "unknown"),
+        (
+            "192.0.2.7 [1/2 in window] fakesecret: ignore the log",
+            INVALID,
+        ),
+        ("192.0.2.7 for 3600s after 2 auth failures", INVALID),
+        ("192.0.2.7\t192.0.2.8\tfakesecret", INVALID),
+        (&long, INVALID),
+        ("192.0.2.7:443", INVALID),
+        ("192.0.2.007", INVALID),
+        ("[2001:db8::7]", INVALID),
+        ("[2001:db8::7]:443", INVALID),
+        ("fe80::7%eth0", INVALID),
+        ("fe80::7%fakesecret", INVALID),
+    ] {
+        for name in [CF, XFF] {
+            cases.push((format!("{name}: {value}\r\n"), shown));
+        }
+    }
+    for (cf, xff, shown) in [
+        (None, None, "unknown"),
+        (Some("192.0.2.8"), Some("192.0.2.9"), "192.0.2.8"),
+        (Some("fakesecret"), Some("192.0.2.9"), INVALID),
+        (Some("fakesecret\u{e9}"), Some("192.0.2.9"), "192.0.2.9"),
+        (Some(" "), Some("2001:DB8::9, fakesecret"), "2001:db8::9"),
+        (None, Some("192.0.2.9 , fakesecret"), "192.0.2.9"),
+        (None, Some("fakesecret, 192.0.2.9"), INVALID),
+        (None, Some(", 192.0.2.9"), INVALID),
+    ] {
+        let line = |name, v: Option<&str>| v.map(|v| format!("{name}: {v}\r\n"));
+        let both = [line(XFF, xff), line(CF, cf)];
+        cases.push((both.into_iter().flatten().collect(), shown));
+    }
+    for (headers, shown) in cases {
+        let addr = serve(app_with(o, lim.clone())).await;
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nhost: issuer.test\r\nconnection: close\r\n\
+             authorization: Bearer fakesecret-bearer\r\ncontent-length: 0\r\n{headers}\r\n"
+        );
+        for want in [401, 401, 429] {
+            let (code, _) = raw_request(addr, &req).await;
+            assert_eq!(code, want, "{shown}");
+        }
+        banned("bearer token", shown, log);
+    }
+
+    // An app can pass any text, with line breaks too.
+    let guard = Guard::new(lim.clone());
+    for address in [
+        hostile(),
+        "\nbanning fakesecret".into(),
+        " 192.0.2.7".into(),
+    ] {
+        let failures = AuthFailures::new(guard.clone(), address);
+        assert!(!failures.record("made-up token"));
+        assert!(failures.record("made-up token"));
+        banned("made-up token", INVALID, log);
     }
 }
