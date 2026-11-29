@@ -53,6 +53,12 @@ one address. Upgrading: [Migration from 0.1](docs/migration.md).
   document) is logged once, as `oauth: client metadata from "<host>"
   refused: <reason>`. It was logged twice or not at all (refusals at the
   token endpoint for an unavailable document), and with the whole URL.
+- The log has no text from client metadata documents or from errors of the
+  HTTP client, which could forge log lines: `<reason>` above is fixed text,
+  with the HTTP status if there is one. The HTTP responses are the same. Of
+  a `client_id` URL only the host is logged, at most 253 bytes of it, also
+  for sign-ins, authorizations and rejected client assertions. The
+  `client_name` of a new registration is not logged.
 
 - `fetches_shared_and_bounded` failed now and then with "9 connections at
   once": the local HTTPS test server counted a connection until it was

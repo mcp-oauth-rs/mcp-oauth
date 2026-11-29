@@ -22,6 +22,8 @@ const KEY: &str = include_str!("testdata/cimd-test-leaf.key");
 #[derive(Clone, Default)]
 pub struct Route {
     pub status: u16,
+    /// The text after the status.
+    pub reason: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub delay: Duration,
@@ -33,6 +35,7 @@ impl Route {
     pub fn json(body: impl Into<Vec<u8>>) -> Self {
         Route {
             status: 200,
+            reason: "OK".into(),
             headers: vec![("content-type".into(), "application/json".into())],
             body: body.into(),
             delay: Duration::ZERO,
@@ -145,7 +148,10 @@ async fn serve(
     tokio::time::sleep(r.delay).await;
     // Before the first byte of the response: the client cannot be done yet.
     st.active.fetch_sub(1, Ordering::SeqCst);
-    let mut head = format!("HTTP/1.1 {} X\r\nconnection: close\r\n", r.status);
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nconnection: close\r\n",
+        r.status, r.reason
+    );
     for (k, v) in &r.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }

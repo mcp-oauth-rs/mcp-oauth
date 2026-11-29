@@ -7,7 +7,7 @@
 //! codes (as digests) are in `oauth-users.json` (see [`crate::Users`]).
 //! Codes, login tickets, CIMD documents and assertion `jti`s live in memory.
 
-use crate::cimd::{AuthMethod, Cimd, CimdError, url_host};
+use crate::cimd::{AuthMethod, Cimd, CimdError, log_host};
 use crate::guard::{AuthFailures, authenticated, banned_response, serve_when_banned};
 use crate::jwt;
 use crate::users::{Refused, Users};
@@ -1398,9 +1398,8 @@ async fn register(
     o.save_clients(&st);
     drop(st);
     eprintln!(
-        "oauth: registered client {} ({}, {}, {})",
+        "oauth: registered client {} ({}, {})",
         c.client_id,
-        c.client_name.as_deref().unwrap_or("unnamed"),
         c.token_endpoint_auth_method,
         // A pattern may allow any path and query: only the hosts.
         c.redirect_uris
@@ -1466,6 +1465,17 @@ struct ClientInfo {
     label: ClientLabel,
 }
 
+/// A known client for the log: the id of a registered client, which this
+/// server generated, but only the host of a metadata document URL, whose
+/// path and query may hold a secret.
+fn log_client(id: &str) -> String {
+    if id.starts_with("https://") {
+        format!("client from {:?}", log_host(id))
+    } else {
+        format!("client {id}")
+    }
+}
+
 const UNKNOWN_CLIENT: &str = "Unknown client. Remove the connector and add it again.";
 const DCR_CLOSED: &str =
     "This client registration is no longer accepted. Remove the connector and add it again.";
@@ -1500,7 +1510,7 @@ impl OAuth {
         if !self.cimd_allowed(id) {
             eprintln!(
                 "oauth: client_id from {:?} is not in the CIMD allowlist",
-                url_host(id)
+                log_host(id)
             );
             return Err("This client is not allowed on this server.".into());
         }
@@ -1726,8 +1736,8 @@ impl OAuth {
         match res {
             Ok((subject, generation)) => {
                 eprintln!(
-                    "oauth: {subject} signed in with an enrolment code for client {}",
-                    pending.client_id
+                    "oauth: {subject} signed in with an enrolment code for {}",
+                    log_client(&pending.client_id)
                 );
                 pending.subject = Some((subject, generation));
                 self.ticket(pending, &label, now)
@@ -1790,7 +1800,7 @@ impl OAuth {
             st.codes.insert(digest(&code), pending.clone());
         }
         let who = pending.subject.as_ref().map_or("?", |(s, _)| s.as_str());
-        eprintln!("oauth: {who} authorized client {}", pending.client_id);
+        eprintln!("oauth: {who} authorized {}", log_client(&pending.client_id));
         self.redirect(
             &pending.redirect_uri,
             &[("code", &code)],
@@ -1815,8 +1825,9 @@ struct TokenRequest {
 
 /// Why a `private_key_jwt` assertion was not accepted.
 enum AssertionError {
-    /// The client's metadata or keys cannot be fetched right now.
-    Unavailable(String),
+    /// The client's metadata or keys cannot be fetched right now, or too
+    /// many assertions are remembered (already logged).
+    Unavailable,
     /// The client's metadata or key set is unusable (not counted against the IP).
     Unusable(String),
     /// Bad assertion: counted as an authentication failure.
@@ -1835,8 +1846,8 @@ impl OAuth {
     ) -> Result<(), Box<Response>> {
         let invalid =
             |d: &str| Box::new(oerr(StatusCode::UNAUTHORIZED, "invalid_client", d).into_response());
-        let unavailable = |e: &str| {
-            eprintln!("oauth: client from {:?}: {e}", url_host(client_id));
+        // The reason is already logged, once.
+        let unavailable = || {
             Box::new(
                 oerr(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1849,13 +1860,13 @@ impl OAuth {
         if !self.cimd_allowed(client_id) {
             eprintln!(
                 "oauth: client_id from {:?} is not in the CIMD allowlist",
-                url_host(client_id)
+                log_host(client_id)
             );
             return Err(invalid("client not allowed"));
         }
         let doc = match self.0.cimd.get(client_id).await {
             Ok(d) => d,
-            Err(CimdError::Unavailable(e)) => return Err(unavailable(&e)),
+            Err(CimdError::Unavailable(_)) => return Err(unavailable()),
             Err(CimdError::Invalid(e)) => return Err(invalid(&format!("client metadata: {e}"))),
         };
         let Some(assertion) = r.client_assertion.as_deref() else {
@@ -1882,10 +1893,13 @@ impl OAuth {
         }
         match self.verify_assertion(&doc, assertion, now).await {
             Ok(()) => Ok(()),
-            Err(AssertionError::Unavailable(e)) => Err(unavailable(&e)),
+            Err(AssertionError::Unavailable) => Err(unavailable()),
             Err(AssertionError::Unusable(e)) => Err(invalid(&e)),
             Err(AssertionError::Rejected(e)) => {
-                eprintln!("oauth: client assertion for {client_id} rejected: {e}");
+                eprintln!(
+                    "oauth: client assertion from {:?} rejected: {e}",
+                    log_host(client_id)
+                );
                 record_failure(failures, "oauth client assertion");
                 Err(invalid("client authentication failed"))
             }
@@ -1902,8 +1916,8 @@ impl OAuth {
     ) -> Result<(), AssertionError> {
         let rejected = |s: &str| AssertionError::Rejected(s.to_string());
         let key_err = |e: CimdError| match e {
-            CimdError::Unavailable(s) => AssertionError::Unavailable(s),
-            CimdError::Invalid(s) => AssertionError::Unusable(s),
+            CimdError::Unavailable(_) => AssertionError::Unavailable,
+            CimdError::Invalid(r) => AssertionError::Unusable(r.to_string()),
         };
         let a = jwt::parse(assertion).map_err(rejected)?;
         let token_endpoint = self.token_endpoint();
@@ -1935,9 +1949,11 @@ impl OAuth {
             return Err(rejected("client assertion replayed (jti already used)"));
         }
         if st.used_jtis.len() >= MAX_JTIS {
-            return Err(AssertionError::Unavailable(
-                "too many recent client assertions".into(),
-            ));
+            eprintln!(
+                "oauth: client from {:?}: too many recent client assertions",
+                log_host(&doc.client_id)
+            );
+            return Err(AssertionError::Unavailable);
         }
         st.used_jtis.insert(key, exp);
         Ok(())
@@ -2423,6 +2439,12 @@ impl OAuth {
             .tokens
             .issue_for(client_id, SCOPE, &resource, now, user, REFRESH_TTL);
         (i.access_token, i.refresh_token)
+    }
+
+    /// Tests: no room for the `jti` of another client assertion.
+    pub(crate) fn fill_jtis_for_tests(&self) {
+        let jtis = (0..MAX_JTIS).map(|i| (i.to_string(), u64::MAX));
+        self.lock().used_jtis.extend(jtis);
     }
 
     /// Tests: a token family as version 0.1 issued it (no user), saved.

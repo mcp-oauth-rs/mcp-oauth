@@ -23,9 +23,11 @@ increments. See [Users and sign-in](sign-in.md).
 
 `cargo test`: unit tests per module and end-to-end flows (`src/flow_tests.rs`:
 DCR, CIMD public and `private_key_jwt`, allowlist and DCR grace, failure
-counting, a banned shared IP; `src/log_tests.rs`: no secret of a request
-and no issued credential in the output of a server run as a child process,
-dependencies at trace level included; `src/sign_in_tests.rs`:
+counting, a banned shared IP; `src/log_tests.rs`: no secret of a request,
+no text of a client metadata document and no issued credential in the
+output of a server run as a child process, dependencies at trace level
+included, and exactly one whole line for each refusal;
+`src/sign_in_tests.rs`:
 allowlist, expired, reused and other people's codes, racing sign-ins,
 revocation by another handle for bearer and refresh, the ban on code
 failures, the subject in the grant, the adoption of 0.1 grants;

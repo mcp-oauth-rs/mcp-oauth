@@ -15,8 +15,9 @@
 //!
 //! Every refusal (bad URL, IP address host, private address, fetch cap,
 //! size, status, invalid document or key set) is logged once on stderr as
-//! `oauth: client metadata from "<host>" refused: <reason>`; no reason names
-//! the path or query of the URL.
+//! `oauth: client metadata from "<host>" refused: <reason>`. The reason is
+//! fixed text, with the HTTP status if there is one ([`Reason`]): nothing
+//! from the rest of the URL, the document or another error.
 
 use crate::jwt::{self, Jwk};
 use crate::oauth::{is_loopback, pattern_matches, uri_parts};
@@ -34,6 +35,8 @@ const JWKS_REFETCH: Duration = Duration::from_secs(60);
 const MAX_ENTRIES: usize = 256;
 const MAX_REDIRECT_URIS: usize = 64;
 const MAX_URL: usize = 512;
+/// Longest DNS name: the log shows no more of a host ([`log_host`]).
+const MAX_HOST: usize = 253;
 /// Outgoing fetches at once, documents and key sets together.
 pub const MAX_FETCHES: usize = 8;
 /// Outgoing fetches at once to one host (claude.ai serves two documents).
@@ -64,19 +67,70 @@ impl ClientDoc {
     }
 }
 
+/// Why a URL, document or key set is refused, once for the log and once for
+/// the HTTP response (`Display`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reason {
+    /// Fixed text.
+    log: &'static str,
+    /// The HTTP status after `log`, if it is the reason.
+    status: Option<u16>,
+    /// For the response only, never the log: it may have text from the
+    /// document, the server or an error of the HTTP client.
+    text: String,
+}
+
+impl Reason {
+    fn new(log: &'static str, text: String) -> Self {
+        Reason {
+            log,
+            status: None,
+            text,
+        }
+    }
+
+    /// The host did not answer 200.
+    fn status(status: u16, text: String) -> Self {
+        Reason {
+            log: "HTTP status",
+            status: Some(status),
+            text,
+        }
+    }
+}
+
+/// A fixed text, the same in the log and the response.
+impl From<&'static str> for Reason {
+    fn from(s: &'static str) -> Self {
+        Reason::new(s, s.into())
+    }
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum CimdError {
     /// Network trouble or a server error at the client: try again later.
-    Unavailable(String),
+    Unavailable(Reason),
     /// The URL or the document is not acceptable.
-    Invalid(String),
+    Invalid(Reason),
+}
+
+impl CimdError {
+    fn reason(&self) -> &Reason {
+        match self {
+            CimdError::Unavailable(r) | CimdError::Invalid(r) => r,
+        }
+    }
 }
 
 impl std::fmt::Display for CimdError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CimdError::Unavailable(s) | CimdError::Invalid(s) => f.write_str(s),
-        }
+        self.reason().fmt(f)
     }
 }
 
@@ -122,18 +176,26 @@ fn dns_host(u: &str) -> Option<String> {
     reqwest::Url::parse(u).ok()?.domain().map(String::from)
 }
 
-/// The host of `u` as written, for the log.
-pub(crate) fn url_host(u: &str) -> &str {
+/// The host of `u` as written.
+fn url_host(u: &str) -> &str {
     uri_parts(u).map_or("(no host)", |p| p.host)
 }
 
+/// The host of `u` for the log, cut to [`MAX_HOST`] bytes. Anyone may have
+/// sent it: always log it escaped (`{:?}`).
+pub(crate) fn log_host(u: &str) -> &str {
+    let h = url_host(u);
+    &h[..h.floor_char_boundary(MAX_HOST)]
+}
+
 /// The log line of a refused client metadata document or key set: its host
-/// and the reason, never the path or query of the URL (the reasons name
-/// only the host).
+/// and the fixed text of the [`Reason`].
 fn refusal_line(url: &str, e: &CimdError) -> String {
+    let Reason { log, status, .. } = e.reason();
+    let status = status.map(|s| format!(" {s}")).unwrap_or_default();
     format!(
-        "oauth: client metadata from {:?} refused: {e}",
-        url_host(url)
+        "oauth: client metadata from {:?} refused: {log}{status}",
+        log_host(url)
     )
 }
 
@@ -213,9 +275,13 @@ fn sanitize_name(n: &str) -> Option<String> {
 /// authentication `none` and/or `private_key_jwt` (the plural
 /// `token_endpoint_auth_methods_supported`, else the singular
 /// `token_endpoint_auth_method`, else `none`).
-pub fn parse_doc(url: &str, body: &[u8], patterns: &[String]) -> Result<ClientDoc, String> {
-    let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("client metadata is not JSON: {e}"))?;
+pub fn parse_doc(url: &str, body: &[u8], patterns: &[String]) -> Result<ClientDoc, Reason> {
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| {
+        Reason::new(
+            "client metadata is not JSON",
+            format!("client metadata is not JSON: {e}"),
+        )
+    })?;
     let m = v
         .as_object()
         .ok_or("client metadata is not a JSON object")?;
@@ -225,7 +291,7 @@ pub fn parse_doc(url: &str, body: &[u8], patterns: &[String]) -> Result<ClientDo
     if m.contains_key("client_secret") || m.contains_key("client_secret_expires_at") {
         return Err("client metadata must not contain a client secret".into());
     }
-    let strings = |k: &str| -> Result<Option<Vec<String>>, String> {
+    let strings = |k: &str| -> Result<Option<Vec<String>>, Reason> {
         match m.get(k) {
             None | Some(serde_json::Value::Null) => Ok(None),
             Some(serde_json::Value::Array(a)) => a
@@ -233,8 +299,16 @@ pub fn parse_doc(url: &str, body: &[u8], patterns: &[String]) -> Result<ClientDo
                 .map(|x| x.as_str().map(String::from))
                 .collect::<Option<Vec<_>>>()
                 .map(Some)
-                .ok_or(format!("client metadata {k} must be strings")),
-            Some(_) => Err(format!("client metadata {k} must be an array")),
+                .ok_or_else(|| {
+                    Reason::new(
+                        "a client metadata list must be strings",
+                        format!("client metadata {k} must be strings"),
+                    )
+                }),
+            Some(_) => Err(Reason::new(
+                "a client metadata list must be an array",
+                format!("client metadata {k} must be an array"),
+            )),
         }
     };
     let uris = strings("redirect_uris")?.unwrap_or_default();
@@ -290,9 +364,12 @@ pub fn parse_doc(url: &str, body: &[u8], patterns: &[String]) -> Result<ClientDo
         }
     }
     if auth_methods.is_empty() {
-        return Err(format!(
-            "client metadata offers no usable token_endpoint_auth_method ({}); supported: none, private_key_jwt with jwks or jwks_uri",
-            declared.join(", ")
+        return Err(Reason::new(
+            "client metadata offers no usable token_endpoint_auth_method",
+            format!(
+                "client metadata offers no usable token_endpoint_auth_method ({}); supported: none, private_key_jwt with jwks or jwks_uri",
+                declared.join(", ")
+            ),
         ));
     }
     Ok(ClientDoc {
@@ -354,6 +431,17 @@ impl Fetcher {
         match self {
             Fetcher::Http(c) => {
                 let unavailable = |e: reqwest::Error| {
+                    let log = if e.is_timeout() {
+                        "timeout"
+                    } else if e.is_dns() {
+                        "DNS error or no public address"
+                    } else if e.is_connect() {
+                        "cannot connect"
+                    } else if e.is_builder() {
+                        "URL refused by the HTTP client"
+                    } else {
+                        "broken HTTP response"
+                    };
                     let e = e.without_url();
                     let mut msg = format!("cannot fetch from {host}: {e}");
                     let mut src = std::error::Error::source(&e);
@@ -361,7 +449,7 @@ impl Fetcher {
                         msg.push_str(&format!(": {s}"));
                         src = s.source();
                     }
-                    CimdError::Unavailable(msg)
+                    CimdError::Unavailable(Reason::new(log, msg))
                 };
                 let mut r = c
                     .get(url)
@@ -371,22 +459,20 @@ impl Fetcher {
                     .map_err(unavailable)?;
                 let st = r.status();
                 if st.is_server_error() {
-                    return Err(CimdError::Unavailable(format!("{host} answered {st}")));
+                    let why = Reason::status(st.as_u16(), format!("{host} answered {st}"));
+                    return Err(CimdError::Unavailable(why));
                 }
                 if st != reqwest::StatusCode::OK {
-                    return Err(CimdError::Invalid(format!("{host} answered {st}, not 200")));
+                    let text = format!("{host} answered {st}, not 200");
+                    return Err(CimdError::Invalid(Reason::status(st.as_u16(), text)));
                 }
                 if r.content_length().is_some_and(|n| n > MAX_DOC as u64) {
-                    return Err(CimdError::Invalid(format!(
-                        "document at {host} is larger than 64 KiB"
-                    )));
+                    return Err(too_large(host));
                 }
                 let mut body = Vec::new();
                 while let Some(chunk) = r.chunk().await.map_err(unavailable)? {
                     if body.len() + chunk.len() > MAX_DOC {
-                        return Err(CimdError::Invalid(format!(
-                            "document at {host} is larger than 64 KiB"
-                        )));
+                        return Err(too_large(host));
                     }
                     body.extend_from_slice(&chunk);
                 }
@@ -395,17 +481,29 @@ impl Fetcher {
             #[cfg(test)]
             Fetcher::Static(m) => match m.lock().unwrap().get(url).cloned() {
                 Some((200, b)) if b.len() <= MAX_DOC => Ok(b),
-                Some((200, _)) => Err(CimdError::Invalid(format!(
-                    "document at {host} is larger than 64 KiB"
+                Some((200, _)) => Err(too_large(host)),
+                Some((s, _)) if s >= 500 => Err(CimdError::Unavailable(Reason::status(
+                    s,
+                    format!("{host} answered {s}"),
                 ))),
-                Some((s, _)) if s >= 500 => {
-                    Err(CimdError::Unavailable(format!("{host} answered {s}")))
-                }
-                Some((s, _)) => Err(CimdError::Invalid(format!("{host} answered {s}, not 200"))),
-                None => Err(CimdError::Unavailable(format!("cannot fetch from {host}"))),
+                Some((s, _)) => Err(CimdError::Invalid(Reason::status(
+                    s,
+                    format!("{host} answered {s}, not 200"),
+                ))),
+                None => Err(CimdError::Unavailable(Reason::new(
+                    "cannot connect",
+                    format!("cannot fetch from {host}"),
+                ))),
             },
         }
     }
+}
+
+fn too_large(host: &str) -> CimdError {
+    CimdError::Invalid(Reason::new(
+        "document is larger than 64 KiB",
+        format!("document at {host} is larger than 64 KiB"),
+    ))
 }
 
 /// One of the [`MAX_FETCHES_PER_HOST`] fetch slots of `host`, given back on
@@ -552,13 +650,17 @@ impl Cimd {
     /// One fetch of `url` (host `host`) in a free per-host and global slot.
     async fn fetch_now(&self, url: &str, host: &str) -> Result<Arc<Vec<u8>>, CimdError> {
         let Some(_host_slot) = HostSlot::take(self, host.to_string()) else {
-            return Err(CimdError::Unavailable(format!(
-                "not fetching: {MAX_FETCHES_PER_HOST} fetches from {host} in progress"
+            return Err(CimdError::Unavailable(Reason::new(
+                "too many fetches from this host in progress",
+                format!("not fetching: {MAX_FETCHES_PER_HOST} fetches from {host} in progress"),
             )));
         };
         let Ok(_slot) = self.fetch_slots.try_acquire() else {
-            return Err(CimdError::Unavailable(format!(
-                "not fetching from {host}: {MAX_FETCHES} client metadata fetches in progress"
+            return Err(CimdError::Unavailable(Reason::new(
+                "too many fetches in progress",
+                format!(
+                    "not fetching from {host}: {MAX_FETCHES} client metadata fetches in progress"
+                ),
             )));
         };
         self.fetcher.get(url, host).await.map(Arc::new)
@@ -594,7 +696,8 @@ impl Cimd {
     /// refusal is logged once, by host (see [`log_refusal`]).
     pub async fn get(&self, url: &str) -> Result<Arc<ClientDoc>, CimdError> {
         if let Err(why) = check_url(url) {
-            let e = CimdError::Invalid(format!("client_id URL: {why}"));
+            let text = format!("client_id URL: {why}");
+            let e = CimdError::Invalid(Reason::new("bad client_id URL", text));
             log_refusal(url, &e);
             return Err(e);
         }
@@ -611,7 +714,7 @@ impl Cimd {
                     Some(d) => {
                         eprintln!(
                             "oauth: using the cached client metadata of {:?}",
-                            url_host(url)
+                            log_host(url)
                         );
                         Ok(d)
                     }
@@ -682,7 +785,10 @@ impl Cimd {
             .as_ref()
             .and_then(jwt::parse_jwks)
         else {
-            let e = CimdError::Invalid(format!("jwks_uri at {} is not a JWK Set", url_host(uri)));
+            let e = CimdError::Invalid(Reason::new(
+                "jwks_uri is not a JWK Set",
+                format!("jwks_uri at {} is not a JWK Set", url_host(uri)),
+            ));
             log_refusal(uri, &e);
             return Err(e);
         };
@@ -759,7 +865,10 @@ pub(crate) mod tests {
             "patterns filter"
         );
         assert_eq!(ok.auth_methods, [AuthMethod::None], "default none");
-        let err = |extra: &str| parse_doc(u, doc(extra).as_bytes(), &p).unwrap_err();
+        let err = |extra: &str| {
+            let r = parse_doc(u, doc(extra).as_bytes(), &p).unwrap_err();
+            r.to_string()
+        };
         assert!(err(r#","client_secret":"s""#).contains("secret"));
         assert!(
             err(r#","token_endpoint_auth_method":"client_secret_basic""#).contains("shared-secret")
@@ -784,6 +893,7 @@ pub(crate) mod tests {
         assert!(
             parse_doc("https://app.example/other.json", doc("").as_bytes(), &p)
                 .unwrap_err()
+                .text
                 .contains("differs")
         );
         assert!(parse_doc(u, b"[1]", &p).is_err());
@@ -793,6 +903,7 @@ pub(crate) mod tests {
         assert!(
             parse_doc(u, no_allowed.as_bytes(), &p)
                 .unwrap_err()
+                .text
                 .contains("redirect_uris")
         );
         let ctrl = format!(
@@ -989,28 +1100,38 @@ pub(crate) mod tests {
         CLAUDE_DOC.replace(CLAUDE, url)
     }
 
-    /// Every refusal names the host and never the path or query of the URL
-    /// (the reasons are logged as they are, see [`refusal_line`]): a bad
-    /// URL, an IP address host, an unresolvable name, 404, 5xx, a document
-    /// too large, an invalid document, a key set that is not one.
+    /// The line of a refusal has the host and a fixed text, also for the two
+    /// refusals that no request can cause (`src/log_tests.rs` has the
+    /// others): a fetch or keys of a document that the checks before refuse.
     #[tokio::test]
-    async fn refusals_name_the_host_only() {
+    async fn refusal_lines() {
         let (srv, c) = http(patterns()).await;
         let secret = "/s3cret-path?q=s3cret";
         let mut big = Vec::new();
         big.resize(MAX_DOC + 1, b' ');
         srv.route(secret, Route::json("{}"));
         let mut refusals = Vec::new();
-        for url in [
-            format!("http://a.cimd.test{secret}"),
-            format!("https://10.0.0.1{secret}"),
-            format!("https://0x7f.0.0.1:{}{secret}", srv.port),
-            format!("https://other.example{secret}"),
-            srv.url("a", secret),
+        let bad = "bad client_id URL";
+        for (url, why) in [
+            (format!("http://a.cimd.test{secret}"), bad),
+            (format!("https://10.0.0.1{secret}"), bad),
+            (format!("https://0x7f.0.0.1:{}{secret}", srv.port), bad),
+            (
+                format!("https://other.example{secret}"),
+                "DNS error or no public address",
+            ),
+            (
+                srv.url("a", secret),
+                "client metadata client_id differs from its URL",
+            ),
         ] {
-            refusals.push((url.clone(), c.get(&url).await.unwrap_err()));
+            refusals.push((url.clone(), c.get(&url).await.unwrap_err(), why));
         }
-        for (status, body) in [(404, Vec::new()), (503, Vec::new()), (200, big)] {
+        for (status, body, why) in [
+            (404, Vec::new(), "HTTP status 404"),
+            (503, Vec::new(), "HTTP status 503"),
+            (200, big, "document is larger than 64 KiB"),
+        ] {
             srv.route(
                 secret,
                 Route {
@@ -1020,7 +1141,7 @@ pub(crate) mod tests {
                 },
             );
             let url = srv.url(&format!("s{status}"), secret);
-            refusals.push((url.clone(), c.get(&url).await.unwrap_err()));
+            refusals.push((url.clone(), c.get(&url).await.unwrap_err(), why));
         }
         let page = srv.url("k", "/doc");
         let jwks = srv.url("k", secret);
@@ -1034,12 +1155,26 @@ pub(crate) mod tests {
         );
         srv.route(secret, Route::json("{}"));
         let d = c.get(&page).await.unwrap();
-        refusals.push((jwks.clone(), c.keys(&d, false).await.unwrap_err()));
-        assert_eq!(refusals.len(), 9);
-        for (url, e) in &refusals {
-            let line = refusal_line(url, e);
-            assert!(!line.contains("s3cret"), "{line}");
-            assert!(line.contains(&format!("{:?}", url_host(url))), "{line}");
+        let e = c.keys(&d, false).await.unwrap_err();
+        refusals.push((jwks.clone(), e, "jwks_uri is not a JWK Set"));
+        let no_keys = ClientDoc {
+            jwks_uri: None,
+            ..(*d).clone()
+        };
+        let e = c.keys(&no_keys, false).await.unwrap_err();
+        let why = "client metadata has no jwks or jwks_uri";
+        refusals.push((page.clone(), e, why));
+        let ip = format!("https://127.1{secret}");
+        let e = c.fetch(&ip).await.unwrap_err();
+        let why = "not fetching: host must be a public DNS name";
+        refusals.push((ip, e, why));
+        assert_eq!(refusals.len(), 11);
+        for (url, e, why) in &refusals {
+            let host = url_host(url);
+            assert_eq!(
+                refusal_line(url, e),
+                format!("oauth: client metadata from \"{host}\" refused: {why}")
+            );
         }
     }
 
@@ -1068,7 +1203,7 @@ pub(crate) mod tests {
                 },
             );
             match c.get(&url).await {
-                Err(CimdError::Invalid(e)) => assert!(e.contains("64 KiB"), "{e}"),
+                Err(CimdError::Invalid(e)) => assert!(e.text.contains("64 KiB"), "{e}"),
                 r => panic!("{path}: {r:?}"),
             }
         }
@@ -1205,7 +1340,7 @@ pub(crate) mod tests {
         for t in tasks {
             match t.await.unwrap() {
                 Ok(_) => served += 1,
-                Err(CimdError::Unavailable(e)) => assert!(e.contains("in progress"), "{e}"),
+                Err(CimdError::Unavailable(e)) => assert!(e.text.contains("in progress"), "{e}"),
                 r => panic!("{r:?}"),
             }
         }
@@ -1255,7 +1390,7 @@ pub(crate) mod tests {
             .unwrap();
         let t = Instant::now();
         match c.get(&url).await {
-            Err(CimdError::Unavailable(e)) => assert!(e.contains("in progress"), "{e}"),
+            Err(CimdError::Unavailable(e)) => assert!(e.text.contains("in progress"), "{e}"),
             r => panic!("{r:?}"),
         }
         assert!(
@@ -1298,7 +1433,7 @@ pub(crate) mod tests {
         srv.route("/third", Route::json(doc_for(&third)));
         let t = Instant::now();
         match c.get(&third).await {
-            Err(CimdError::Unavailable(e)) => assert!(e.contains("from a.cimd.test"), "{e}"),
+            Err(CimdError::Unavailable(e)) => assert!(e.text.contains("from a.cimd.test"), "{e}"),
             r => panic!("{r:?}"),
         }
         assert!(
@@ -1341,7 +1476,9 @@ pub(crate) mod tests {
                 c.fetch(&url).await.map(|_| ()),
             ] {
                 match r {
-                    Err(CimdError::Invalid(e)) => assert!(e.contains("public DNS name"), "{e}"),
+                    Err(CimdError::Invalid(e)) => {
+                        assert!(e.text.contains("public DNS name"), "{e}")
+                    }
                     r => panic!("{url}: {r:?}"),
                 }
             }
@@ -1362,7 +1499,7 @@ pub(crate) mod tests {
             .get(&format!("https://localhost:{}/doc", srv.port), "localhost")
             .await
         {
-            Err(CimdError::Unavailable(e)) => assert!(e.contains("no public address"), "{e}"),
+            Err(CimdError::Unavailable(e)) => assert!(e.text.contains("no public address"), "{e}"),
             r => panic!("{r:?}"),
         }
         assert_eq!(srv.total_hits(), 0);
@@ -1383,7 +1520,7 @@ pub(crate) mod tests {
         let e = c.get("https://localtest.me/x").await.unwrap_err();
         eprintln!("localtest.me: {e}");
         assert!(
-            matches!(&e, CimdError::Unavailable(m) if m.contains("no public address")),
+            matches!(&e, CimdError::Unavailable(m) if m.text.contains("no public address")),
             "{e}"
         );
     }
